@@ -269,14 +269,74 @@ def extract_sql(llm_response: str) -> str:
     return llm_response.strip()
 
 
+# SQL produced by the LLM is untrusted: the user question (or data echoed back
+# into the prompt) can steer the model into emitting statements that modify the
+# database. T-SQL does not need ";" between statements and accepts COMMIT inside
+# a batch, so "SELECT ...<newline>DELETE FROM t<newline>COMMIT" used to pass the
+# old "contains a SELECT" check and was committed by the server.
+#
+# Keywords that write data, change schema/permissions/session state, control
+# transactions or run code; none belongs in a read-only SELECT.
+_FORBIDDEN_SQL_KEYWORDS = frozenset({
+    "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE INTO",
+    "CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "COMMENT",
+    "GRANT", "REVOKE", "DENY",
+    "EXEC", "EXECUTE", "CALL",
+    "COMMIT", "ROLLBACK", "SAVEPOINT", "BEGIN", "TRANSACTION", "TRAN",
+    "DECLARE", "SET", "USE",
+    "INTO",
+    "BACKUP", "RESTORE", "DBCC", "SHUTDOWN", "KILL", "RECONFIGURE", "WAITFOR",
+    "BULK", "COPY", "ATTACH", "DETACH", "PRAGMA", "VACUUM", "LOCK", "UNLOCK",
+})
+# T-SQL commands/functions that sqlparse does not tokenize as keywords: remote or
+# file-system access, server administration, and time-based denial of service.
+_FORBIDDEN_SQL_NAMES = frozenset({
+    "OPENROWSET", "OPENQUERY", "OPENDATASOURCE", "OPENXML",
+    "WAITFOR", "DBCC", "RECONFIGURE", "SHUTDOWN", "XP_CMDSHELL",
+})
+
+
+def sql_rejection_reason(sql: str) -> Optional[str]:
+    """
+    Return why ``sql`` is not a single read-only SELECT, or None if it is.
+
+    Accepts exactly one statement whose type is SELECT (CTEs included) and that
+    contains no data-modifying, transaction-control, procedural or remote-access
+    keyword outside comments and string literals.
+    """
+    statements = [
+        s for s in sqlparse.parse(sql)
+        if s.token_first(skip_cm=True, skip_ws=True) is not None
+    ]
+    if len(statements) != 1:
+        return f"expected exactly one SQL statement, found {len(statements)}"
+    stmt = statements[0]
+    stmt_type = stmt.get_type().upper()
+    if stmt_type != "SELECT":
+        return f"statement type is {stmt_type}, only SELECT is allowed"
+    for tok in stmt.flatten():
+        if tok.is_whitespace or tok.ttype in sqlparse.tokens.Comment or tok.ttype in sqlparse.tokens.Literal.String:
+            continue
+        word = tok.normalized.upper()
+        if tok.is_keyword and word in _FORBIDDEN_SQL_KEYWORDS:
+            return f"forbidden keyword {word}"
+        if tok.ttype in sqlparse.tokens.Keyword.DML and word != "SELECT":
+            return f"forbidden keyword {word}"
+        if tok.ttype in sqlparse.tokens.Keyword.DDL:
+            return f"forbidden keyword {word}"
+        if word in _FORBIDDEN_SQL_NAMES:
+            return f"forbidden command {word}"
+    return None
+
+
 def is_sql_valid(sql: str) -> bool:
-    """Check if SQL contains valid SELECT statement."""
+    """Check that SQL is a single read-only SELECT statement (see sql_rejection_reason)."""
     logger.flowdebug("🔎 is_sql_valid: validating SQL (%s chars)", len(sql))
-    for stmt in sqlparse.parse(sql):
-        if stmt.get_type().upper() == "SELECT":
-            logger.flowdebug("🔎 is_sql_valid: found SELECT → valid")
-            return True
-    logger.flowdebug("🔎 is_sql_valid: no SELECT found → invalid")
+    reason = sql_rejection_reason(sql)
+    if reason is None:
+        logger.flowdebug("🔎 is_sql_valid: single read-only SELECT → valid")
+        return True
+    logger.flowdebug("🔎 is_sql_valid: rejected → %s", reason)
     return False
 
 
