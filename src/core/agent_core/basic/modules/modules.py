@@ -37,6 +37,7 @@ from core.agent_core.basic.modules.utils.db_utils import (
     list_columns,
     extract_sql,
     is_sql_valid,
+    sql_rejection_reason,
     execute_query,
 )
 from core.agent_core.basic.modules.utils.clar_utils import (
@@ -751,7 +752,10 @@ class ValidateAndRepairSQL(Module):
 
             sql_clean = extract_sql(sql)
             if not is_sql_valid(sql_clean):
-                verdict, cause = "INVALID", "Query is not a SELECT statement."
+                verdict, cause = "INVALID", (
+                    "Query is not a single read-only SELECT statement: "
+                    f"{sql_rejection_reason(sql_clean)}."
+                )
             else:
                 try:
                     df = execute_query(self.engine, sql_clean)
